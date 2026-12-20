@@ -1,0 +1,522 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Mia's Awakening</title>
+<style>
+  html,body{margin:0;height:100%;background:#120a1a;overflow:hidden;font-family:Arial,Helvetica,sans-serif}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center}
+  canvas{background:#000;touch-action:none;user-select:none;-webkit-user-select:none;display:block}
+</style>
+<!-- CrazyGames SDK (needed for the CrazyGames build; the game also runs without it) -->
+<script src="https://sdk.crazygames.com/crazygames-sdk-v3.js"></script>
+</head>
+<body>
+<div id="wrap"><canvas id="c"></canvas></div>
+<script>
+(() => {
+"use strict";
+const W = 960, H = 540, GROUND = 450, GRAV = 0.8, JUMP_V = -15.5;
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+cv.width = W; cv.height = H;
+function fit() { const s = Math.min(innerWidth / W, innerHeight / H); cv.style.width = W * s + 'px'; cv.style.height = H * s + 'px'; }
+addEventListener('resize', fit); fit();
+
+/* ---------- storage ---------- */
+const store = {
+  get(k, d) { try { const v = localStorage.getItem('mia_' + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem('mia_' + k, JSON.stringify(v)); } catch (e) {} }
+};
+let progress = store.get('progress', 0);      // highest unlocked story level (0-5), 6 = story finished
+let bestEndless = store.get('bestEndless', 0);
+let bestStory = store.get('bestStory', 0);
+let muted = store.get('muted', false);
+let adMute = false;
+
+/* ---------- CrazyGames SDK wrapper (safe if SDK is missing) ---------- */
+const CG = {
+  ready: false,
+  async init() { try { if (window.CrazyGames && CrazyGames.SDK) { await CrazyGames.SDK.init(); this.ready = true; } } catch (e) {} },
+  start() { try { if (this.ready) CrazyGames.SDK.game.gameplayStart(); } catch (e) {} },
+  stop() { try { if (this.ready) CrazyGames.SDK.game.gameplayStop(); } catch (e) {} },
+  ad(done) {
+    if (!this.ready) { done(); return; }
+    try {
+      CrazyGames.SDK.ad.requestAd('midgame', {
+        adStarted: () => { adMute = true; },
+        adFinished: () => { adMute = false; done(); },
+        adError: () => { adMute = false; done(); }
+      });
+    } catch (e) { adMute = false; done(); }
+  }
+};
+CG.init();
+
+/* ---------- audio (generated, no files needed) ---------- */
+let AC = null;
+function beep(f, d, type = 'sine', v = 0.07, slide = 0) {
+  if (muted || adMute) return;
+  try {
+    AC = AC || new (window.AudioContext || window.webkitAudioContext)();
+    const o = AC.createOscillator(), g = AC.createGain(), t = AC.currentTime;
+    o.type = type; o.frequency.setValueAtTime(f, t);
+    if (slide) o.frequency.linearRampToValueAtTime(f + slide, t + d);
+    g.gain.setValueAtTime(v, t); g.gain.exponentialRampToValueAtTime(0.001, t + d);
+    o.connect(g); g.connect(AC.destination); o.start(t); o.stop(t + d);
+  } catch (e) {}
+}
+const sfx = {
+  jump: () => beep(380, .14, 'square', .04, 220),
+  coin: () => { beep(740, .09, 'triangle', .07); setTimeout(() => beep(988, .12, 'triangle', .07), 70); },
+  hit: () => beep(140, .3, 'sawtooth', .08, -80),
+  win: () => [523, 659, 784, 1047].forEach((f, i) => setTimeout(() => beep(f, .2, 'triangle', .07), i * 120)),
+  click: () => beep(520, .06, 'square', .03)
+};
+
+/* ---------- levels ---------- */
+// phase 0 = chasing love (hearts), phase 1 = waking up (stars), phase 2 = endless self-love
+const LEVELS = [
+  { phase: 0, goal: 8,  speed: 5.0, gap: [95, 150], name: 'Chasing Love' },
+  { phase: 0, goal: 12, speed: 5.8, gap: [85, 135], name: 'Always Busy' },
+  { phase: 0, goal: 16, speed: 6.6, gap: [75, 120], name: 'The Truth' },
+  { phase: 1, goal: 16, speed: 7.3, gap: [68, 110], name: 'Waking Up' },
+  { phase: 1, goal: 20, speed: 8.1, gap: [62, 100], name: 'Breaking Free' },
+  { phase: 1, goal: 24, speed: 8.9, gap: [56, 92],  name: 'Letting Go' }
+];
+const ENDLESS_INDEX = 6;
+function getLevel(i) {
+  return i < ENDLESS_INDEX ? LEVELS[i] : { phase: 2, goal: Infinity, speed: 9, gap: [60, 95], name: 'Endless Self-Love' };
+}
+const LABELS0 = ['LATER', 'BUSY', 'K.', 'SEEN', 'NOT NOW', 'MAYBE'];
+const LABELS1 = ['EXCUSE', 'LIES', 'DOUBT', 'GUILT', 'FEAR', 'REGRET'];
+
+/* ---------- story ---------- */
+const STORY = {
+  intro: [
+    "Mia is madly in love with Jake.",
+    "She has planned a little surprise, hoping for just one real smile from him.",
+    "Run to him. Collect hearts. Dodge his excuses."
+  ],
+  after: [
+    ["She hands him a gift. Jake barely looks up from his phone.",
+     "\"Hmm? Cool. I'm busy right now.\"",
+     "Mia smiles anyway. Maybe next time."],
+    ["She cooks his favorite meal. He eats it while scrolling.",
+     "\"Can we talk later?\" he says. Again.",
+     "Her heart aches, but she keeps running."],
+    ["Mia finds Jake's phone left unlocked on the table.",
+     "Messages. Jokes about her. Plans that never included her.",
+     "\"She'll wait for me anyway,\" he wrote.",
+     "Something inside Mia goes quiet... and then wakes up.",
+     "Her love was never the problem. His attention was never coming."],
+    ["The dawn feels different. Lighter.",
+     "Mia stops chasing hearts. Now she collects stars: her own worth.",
+     "Excuses and doubts still chase her, but she will not stop."],
+    ["Every star she catches makes her stronger.",
+     "She deletes his number. She blocks the old memories.",
+     "\"I deserve someone who runs towards me too.\""],
+    ["Mia looks back once. Jake is only a tiny figure in the distance.",
+     "She turns around and smiles for the first time in months.",
+     "But healing has no finish line.",
+     "Keep running, Mia. Keep growing.  (Endless Mode unlocked!)"]
+  ]
+};
+
+/* ---------- state ---------- */
+let state = 'menu';          // menu | story | play | paused | over | endlessover
+let lvl = 0, G = null, bgOff = 0, tAll = 0, shake = 0;
+let story = { lines: [], shown: 0, timer: 0, next: null, title: '' };
+let ui = { buttons: [] };
+const P = { x: 150, y: GROUND, vy: 0, onGround: true, jumps: 0, duck: false, runT: 0 };
+let totalScore = 0;
+
+const stars = Array.from({ length: 50 }, () => ({ x: Math.random() * W, y: Math.random() * 280, s: Math.random() * 2 + 1, p: Math.random() * 6 }));
+function makeCity(n, minH, maxH) { const a = []; let x = 0; for (let i = 0; i < n; i++) { const w = 60 + Math.random() * 80; a.push({ x, w, h: minH + Math.random() * (maxH - minH) }); x += w + 6; } return { b: a, total: x }; }
+const cityFar = makeCity(18, 80, 190), cityNear = makeCity(14, 50, 130);
+
+function startLevel(i) {
+  lvl = i;
+  const L = getLevel(i);
+  G = {
+    items: 0, goal: L.goal, speed: L.speed, obs: [], col: [], parts: [], texts: [],
+    spawnDist: 0, next: 500, lives: 3, inv: 0, dist: 0, time: 0, banner: 150,
+    score: 0, phase: L.phase, gapRange: L.gap
+  };
+  P.y = GROUND; P.vy = 0; P.onGround = true; P.jumps = 0; P.duck = false;
+  state = 'play';
+  CG.start();
+}
+
+function openStory(lines, title, next) {
+  story = { lines, shown: 1, timer: 0, next, title };
+  state = 'story';
+  CG.stop();
+}
+
+function beginGame() {
+  if (progress <= 0) openStory(STORY.intro, 'Prologue', () => startLevel(0));
+  else if (progress >= ENDLESS_INDEX) startLevel(0);
+  else startLevel(progress);
+}
+
+function levelComplete() {
+  sfx.win();
+  CG.stop();
+  totalScore += G.score;
+  if (totalScore > bestStory) { bestStory = totalScore; store.set('bestStory', bestStory); }
+  const done = lvl;
+  if (progress < done + 1) { progress = done + 1; store.set('progress', progress); }
+  openStory(STORY.after[done], done === 2 ? 'The Truth' : 'Level ' + (done + 1) + ' complete', () => {
+    CG.ad(() => { if (done + 1 >= ENDLESS_INDEX) startLevel(ENDLESS_INDEX); else startLevel(done + 1); });
+  });
+}
+
+function gameOver() {
+  CG.stop(); sfx.hit();
+  if (lvl >= ENDLESS_INDEX) {
+    const sc = G.score;
+    if (sc > bestEndless) { bestEndless = sc; store.set('bestEndless', bestEndless); }
+    state = 'endlessover';
+  } else state = 'over';
+}
+
+/* ---------- input ---------- */
+function jumpPress() {
+  if (state !== 'play') return;
+  if (P.jumps < 2) { P.vy = JUMP_V; P.onGround = false; P.jumps++; sfx.jump(); }
+}
+function confirm() {
+  if (state === 'story') {
+    if (story.shown < story.lines.length) { story.shown++; story.timer = 0; sfx.click(); }
+    else { sfx.click(); const n = story.next; story.next = null; if (n) n(); }
+  } else if (state === 'menu') { sfx.click(); beginGame(); }
+  else if (state === 'over') { startLevel(lvl); }
+  else if (state === 'endlessover') { startLevel(ENDLESS_INDEX); }
+  else if (state === 'paused') { togglePause(); }
+}
+function togglePause() {
+  if (state === 'play') { state = 'paused'; CG.stop(); }
+  else if (state === 'paused') { state = 'play'; CG.start(); }
+}
+function toggleMute() { muted = !muted; store.set('muted', muted); }
+function toMenu() { CG.stop(); state = 'menu'; }
+
+addEventListener('keydown', e => {
+  const k = e.key;
+  if ([' ', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(k)) e.preventDefault();
+  if (e.repeat) return;
+  if (k === ' ' || k === 'ArrowUp' || k === 'w' || k === 'W') { state === 'play' ? jumpPress() : confirm(); }
+  else if (k === 'Enter') confirm();
+  else if (k === 'ArrowDown' || k === 's' || k === 'S') P.duck = true;
+  else if (k === 'p' || k === 'P' || k === 'Escape') { if (state === 'play' || state === 'paused') togglePause(); else if (state === 'over' || state === 'endlessover') toMenu(); }
+  else if (k === 'm' || k === 'M') toggleMute();
+});
+addEventListener('keyup', e => { if (e.key === 'ArrowDown' || e.key === 's' || e.key === 'S') P.duck = false; });
+
+function toCanvas(e) { const r = cv.getBoundingClientRect(); return { x: (e.clientX - r.left) / r.width * W, y: (e.clientY - r.top) / r.height * H }; }
+cv.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  const p = toCanvas(e);
+  if (state === 'play') {
+    if (p.x > W - 70 && p.y < 60) { togglePause(); return; }
+    if (p.x < W * 0.65) jumpPress(); else P.duck = true;
+    return;
+  }
+  for (const b of ui.buttons) if (!b.off && p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h) { sfx.click(); b.fn(); return; }
+  confirm();
+});
+addEventListener('pointerup', () => { P.duck = false; });
+document.addEventListener('visibilitychange', () => { if (document.hidden && state === 'play') togglePause(); });
+addEventListener('blur', () => { if (state === 'play') togglePause(); });
+
+/* ---------- update ---------- */
+function rnd(a, b) { return a + Math.random() * (b - a); }
+
+function spawn() {
+  const sp = G.speed;
+  const minPx = sp * 38 + 140;
+  const nextGap = Math.max(minPx, sp * rnd(G.gapRange[0], G.gapRange[1]));
+  const labels = G.phase === 0 ? LABELS0 : LABELS1;
+  const flyChance = G.phase === 0 ? 0.18 : 0.35;
+  const label = labels[(Math.random() * labels.length) | 0];
+  if (Math.random() < flyChance && lvl > 0) {
+    G.obs.push({ x: W + 40, y: GROUND - 112, w: 86, h: 48, type: 'fly', label });
+  } else {
+    const h = 38 + Math.random() * 50, w = 44 + Math.random() * 30;
+    G.obs.push({ x: W + 40, y: GROUND - h, w, h, type: 'block', label });
+  }
+  // collectibles placed in the gap after this obstacle
+  const n = 1 + ((Math.random() * 3) | 0), cx = W + 40 + nextGap * 0.5, cy = GROUND - 45 - Math.random() * 110;
+  for (let i = 0; i < n; i++) G.col.push({ x: cx + i * 42, y: cy - Math.sin(i / Math.max(1, n - 1) * Math.PI) * 28, got: false, p: Math.random() * 6 });
+  G.spawnDist = 0; G.next = nextGap;
+}
+
+function burst(x, y, color) { for (let i = 0; i < 10; i++) G.parts.push({ x, y, vx: rnd(-3, 3), vy: rnd(-4, 1), life: 30, c: color }); }
+
+function update(dt) {
+  tAll += dt;
+  if (state === 'story') {
+    story.timer += dt;
+    if (story.timer > 110 && story.shown < story.lines.length) { story.shown++; story.timer = 0; }
+    return;
+  }
+  if (state !== 'play') return;
+
+  G.time += dt;
+  if (G.phase === 2) G.speed = Math.min(14, 9 + (G.time / 60) * 0.08);
+  const sp = G.speed;
+  G.dist += sp * dt; bgOff += sp * dt;
+  G.score = (G.phase === 2 ? 0 : 0) + G.items * 100 + Math.floor(G.dist / 10);
+  if (G.banner > 0) G.banner -= dt;
+  if (G.inv > 0) G.inv -= dt;
+  if (shake > 0) shake -= dt;
+
+  // endless: gaps tighten over time
+  if (G.phase === 2) { const f = Math.max(0.62, 1 - G.time / 7200); G.gapRange = [60 * f, 95 * f]; }
+
+  // player
+  P.runT += dt * sp * 0.2;
+  P.vy += GRAV * dt * (P.duck && !P.onGround ? 1.6 : 1);
+  P.y += P.vy * dt;
+  if (P.y >= GROUND) { P.y = GROUND; P.vy = 0; P.onGround = true; P.jumps = 0; }
+
+  // spawn
+  G.spawnDist += sp * dt;
+  if (G.spawnDist >= G.next) spawn();
+
+  const ph = P.duck && P.onGround ? 36 : 68;
+  const hb = { x: P.x - 12, y: P.y - ph, w: 24, h: ph - 4 };
+
+  for (const o of G.obs) {
+    o.x -= sp * dt;
+    if (G.inv <= 0 && hb.x < o.x + o.w - 4 && hb.x + hb.w > o.x + 4 && hb.y < o.y + o.h - 3 && hb.y + hb.h > o.y + 3) {
+      G.lives--; G.inv = 90; shake = 14; sfx.hit();
+      G.texts.push({ x: P.x, y: P.y - 90, t: 50, s: '-1 life', c: '#ff5d73' });
+      if (G.lives <= 0) { gameOver(); return; }
+    }
+  }
+  G.obs = G.obs.filter(o => o.x + o.w > -40);
+
+  for (const c of G.col) {
+    c.x -= sp * dt;
+    if (!c.got && Math.hypot(c.x - P.x, c.y - (P.y - ph / 2)) < 32) {
+      c.got = true; G.items++; sfx.coin();
+      burst(c.x, c.y, G.phase === 0 ? '#ff4d8d' : '#ffd84d');
+      G.texts.push({ x: c.x, y: c.y - 10, t: 40, s: G.phase === 0 ? '+1 love' : '+1 worth', c: '#fff' });
+      if (G.items >= G.goal) { levelComplete(); return; }
+    }
+  }
+  G.col = G.col.filter(c => !c.got && c.x > -40);
+
+  for (const p of G.parts) { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 0.2 * dt; p.life -= dt; }
+  G.parts = G.parts.filter(p => p.life > 0);
+  for (const t of G.texts) { t.y -= 0.8 * dt; t.t -= dt; }
+  G.texts = G.texts.filter(t => t.t > 0);
+}
+
+/* ---------- drawing helpers ---------- */
+function circle(x, y, r) { ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill(); }
+function line(x1, y1, x2, y2) { ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke(); }
+function heart(x, y, s, color) {
+  ctx.fillStyle = color; ctx.beginPath();
+  ctx.moveTo(x, y + s * 0.35);
+  ctx.bezierCurveTo(x - s, y - s * 0.4, x - s * 0.5, y - s * 1.1, x, y - s * 0.45);
+  ctx.bezierCurveTo(x + s * 0.5, y - s * 1.1, x + s, y - s * 0.4, x, y + s * 0.35);
+  ctx.fill();
+}
+function star(x, y, r, color) {
+  ctx.fillStyle = color; ctx.beginPath();
+  for (let i = 0; i < 10; i++) { const a = -Math.PI / 2 + i * Math.PI / 5, rr = i % 2 ? r * 0.45 : r; ctx.lineTo(x + Math.cos(a) * rr, y + Math.sin(a) * rr); }
+  ctx.closePath(); ctx.fill();
+}
+function rrect(x, y, w, h, r) { ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath(); }
+function wrap(text, maxW) {
+  const words = text.split(' '), out = []; let cur = '';
+  for (const w of words) { const t = cur ? cur + ' ' + w : w; if (ctx.measureText(t).width > maxW && cur) { out.push(cur); cur = w; } else cur = t; }
+  if (cur) out.push(cur); return out;
+}
+function text(s, x, y, size, color = '#fff', align = 'center', weight = 'bold') {
+  ctx.font = weight + ' ' + size + 'px Arial,Helvetica,sans-serif'; ctx.fillStyle = color; ctx.textAlign = align; ctx.textBaseline = 'middle'; ctx.fillText(s, x, y);
+}
+function button(label, x, y, w, h, fn, off = false) {
+  ui.buttons.push({ x, y, w, h, fn, off });
+  ctx.fillStyle = off ? 'rgba(255,255,255,.12)' : 'rgba(255,77,141,.95)';
+  rrect(x, y, w, h, 14); ctx.fill();
+  text(label, x + w / 2, y + h / 2 + 1, 22, off ? 'rgba(255,255,255,.45)' : '#fff');
+}
+
+function curPhase() { return state === 'menu' ? (progress >= ENDLESS_INDEX ? 2 : progress >= 3 ? 1 : 0) : (G ? G.phase : 0); }
+
+function drawBG(phase) {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  if (phase === 0) { g.addColorStop(0, '#ff7e9d'); g.addColorStop(1, '#ffd1a0'); }
+  else if (phase === 1) { g.addColorStop(0, '#243b7a'); g.addColorStop(1, '#f7b2c7'); }
+  else { const h = (200 + bgOff * 0.02) % 360; g.addColorStop(0, `hsl(${h},60%,14%)`); g.addColorStop(1, `hsl(${(h + 40) % 360},60%,40%)`); }
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  if (phase === 2 || phase === 1) for (const s of stars) { ctx.globalAlpha = 0.4 + 0.6 * Math.abs(Math.sin(tAll * 0.03 + s.p)); ctx.fillStyle = '#fff'; ctx.fillRect(s.x, s.y, s.s, s.s); }
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = phase === 0 ? 'rgba(255,240,200,.85)' : phase === 1 ? 'rgba(255,230,170,.9)' : 'rgba(220,235,255,.8)';
+  circle(700, phase === 1 ? 250 : phase === 0 ? 300 : 110, 70);
+  const cf = phase === 0 ? '#b5446e' : phase === 1 ? '#3b4a8c' : '#16324a';
+  const cn = phase === 0 ? '#8e2f59' : phase === 1 ? '#2a3570' : '#0d2238';
+  for (const [city, col, spd] of [[cityFar, cf, 0.2], [cityNear, cn, 0.5]]) {
+    ctx.fillStyle = col; const off = (bgOff * spd) % city.total;
+    for (let k = -1; k < 2; k++) for (const b of city.b) { const x = b.x - off + k * city.total; if (x < W && x + b.w > 0) ctx.fillRect(x, GROUND - b.h, b.w, b.h + 2); }
+  }
+  ctx.fillStyle = phase === 0 ? '#5b2442' : phase === 1 ? '#232b5c' : '#0a1b2b';
+  ctx.fillRect(0, GROUND, W, H - GROUND);
+  ctx.fillStyle = 'rgba(255,255,255,.25)';
+  const o = bgOff % 80; for (let x = -o; x < W; x += 80) ctx.fillRect(x, GROUND + 22, 40, 4);
+}
+
+function drawGirl(x, y, duck, t, phase, flick) {
+  if (flick && Math.floor(tAll / 4) % 2) return;
+  ctx.save(); ctx.translate(x, y);
+  if (duck) ctx.scale(1, 0.58);
+  const leg = P.onGround ? Math.sin(t) * 9 : 6;
+  ctx.strokeStyle = '#f1c7a5'; ctx.lineWidth = 5; ctx.lineCap = 'round';
+  line(-5, -22, -5 + leg, 0); line(5, -22, 5 - leg, 0);
+  ctx.fillStyle = phase === 0 ? '#ff4d8d' : '#7c5cff';
+  ctx.beginPath(); ctx.moveTo(-8, -52); ctx.lineTo(8, -52); ctx.lineTo(17, -20); ctx.lineTo(-17, -20); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#f6d2b5'; circle(0, -62, 11);
+  ctx.fillStyle = '#4a2c2a'; ctx.beginPath(); ctx.arc(0, -64, 12, Math.PI, 0); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(-15, -58 + Math.sin(t * 0.8) * 3, 5, 11, 0.4, 0, 7); ctx.fill();
+  ctx.fillStyle = '#222'; circle(4, -62, 1.8);
+  ctx.strokeStyle = '#b0524a'; ctx.lineWidth = 1.6; ctx.beginPath();
+  if (phase === 0) ctx.arc(5, -54, 3, Math.PI * 1.1, Math.PI * 1.9); else ctx.arc(5, -57, 3.5, 0.1 * Math.PI, 0.9 * Math.PI);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawJake(x, alpha) {
+  ctx.save(); ctx.globalAlpha = alpha; ctx.translate(x, GROUND);
+  ctx.strokeStyle = '#222a44'; ctx.lineWidth = 7; ctx.lineCap = 'round'; line(-6, -28, -6, 0); line(6, -28, 6, 0);
+  ctx.fillStyle = '#3d6bd8'; rrect(-14, -66, 28, 40, 6); ctx.fill();
+  ctx.fillStyle = '#e8b48f'; circle(2, -78, 12);
+  ctx.fillStyle = '#1b1b1b'; ctx.beginPath(); ctx.arc(2, -81, 12, Math.PI, 0); ctx.fill();
+  ctx.fillStyle = '#111'; rrect(-22, -56, 12, 20, 3); ctx.fill();            // phone
+  ctx.fillStyle = '#7fd0ff'; ctx.fillRect(-20, -54, 8, 14);
+  ctx.restore();
+}
+
+function drawPlay() {
+  ctx.save();
+  if (shake > 0) ctx.translate(rnd(-5, 5), rnd(-5, 5));
+  drawBG(G.phase);
+  // Jake in the distance (phase 0 = right there, phase 1 = fading away)
+  if (G.phase === 0) {
+    drawJake(880, 1);
+    const msgs = ['...', 'Busy.', 'Later.', 'K.'];
+    const m = msgs[Math.floor(tAll / 120) % msgs.length];
+    text(m, 880, GROUND - 120, 18, 'rgba(255,255,255,.85)');
+  } else if (G.phase === 1) {
+    drawJake(880, Math.max(0, 0.6 - (lvl - 3) * 0.25));
+  }
+  // collectibles
+  for (const c of G.col) {
+    const bob = Math.sin(tAll * 0.12 + c.p) * 4;
+    if (G.phase === 0) heart(c.x, c.y + bob, 16, '#ff2e6e'); else star(c.x, c.y + bob, 15, '#ffd84d');
+  }
+  // obstacles
+  for (const o of G.obs) {
+    if (o.type === 'fly') {
+      ctx.fillStyle = G.phase === 0 ? '#6b6f8d' : '#4a3a6a'; rrect(o.x, o.y, o.w, o.h, 22); ctx.fill();
+    } else {
+      ctx.fillStyle = G.phase === 0 ? '#44486a' : '#3a2a58'; rrect(o.x, o.y, o.w, o.h, 8); ctx.fill();
+    }
+    text(o.label, o.x + o.w / 2, o.y + o.h / 2, 13, '#fff');
+  }
+  drawGirl(P.x, P.y, P.duck && P.onGround, P.runT, G.phase, G.inv > 0);
+  for (const p of G.parts) { ctx.globalAlpha = Math.max(0, p.life / 30); ctx.fillStyle = p.c; ctx.fillRect(p.x, p.y, 5, 5); }
+  ctx.globalAlpha = 1;
+  for (const t of G.texts) { ctx.globalAlpha = Math.min(1, t.t / 20); text(t.s, t.x, t.y, 16, t.c); }
+  ctx.globalAlpha = 1;
+  ctx.restore();
+
+  // HUD
+  for (let i = 0; i < 3; i++) heart(34 + i * 34, 36, 13, i < G.lives ? '#ff2e6e' : 'rgba(0,0,0,.35)');
+  const label = G.phase === 2 ? 'ENDLESS SELF-LOVE' : 'LEVEL ' + (lvl + 1) + ' / 6';
+  text(label, W / 2, 24, 18);
+  if (G.phase < 2) {
+    ctx.fillStyle = 'rgba(0,0,0,.35)'; rrect(W / 2 - 130, 42, 260, 14, 7); ctx.fill();
+    ctx.fillStyle = G.phase === 0 ? '#ff4d8d' : '#ffd84d'; rrect(W / 2 - 130, 42, Math.max(14, 260 * G.items / G.goal), 14, 7); ctx.fill();
+    text((G.phase === 0 ? 'Love ' : 'Self-worth ') + G.items + '/' + G.goal, W / 2, 72, 13);
+  } else text('Speed x' + (G.speed / 9).toFixed(2), W / 2, 50, 14);
+  text('Score ' + (G.phase === 2 ? G.score : totalScore + G.score), W - 90, 24, 18, '#fff', 'right');
+  if (G.phase === 2) text('Best ' + bestEndless, W - 90, 48, 14, 'rgba(255,255,255,.8)', 'right');
+  text('II', W - 34, 28, 22);
+  if (G.banner > 0) {
+    ctx.globalAlpha = Math.min(1, G.banner / 40);
+    text(getLevel(lvl).name, W / 2, 190, 40);
+    text(G.phase === 2 ? 'Survive as long as you can. It never ends.' : (G.phase === 0 ? 'Collect ' + G.goal + ' hearts' : 'Collect ' + G.goal + ' stars'), W / 2, 232, 20);
+    text('SPACE / UP: jump (twice!)   DOWN: duck', W / 2, 266, 16, 'rgba(255,255,255,.9)');
+    ctx.globalAlpha = 1;
+  }
+  if (!('ontouchstart' in window) === false && G.banner > 0) text('Tap left: jump   Hold right: duck', W / 2, 296, 16);
+}
+
+function drawOverlay(a = 0.6) { ctx.fillStyle = 'rgba(10,5,20,' + a + ')'; ctx.fillRect(0, 0, W, H); }
+
+function draw() {
+  ui.buttons = [];
+  if (state === 'play' || state === 'paused') {
+    drawPlay();
+    if (state === 'paused') { drawOverlay(); text('PAUSED', W / 2, 220, 52); text('Press P / tap to resume', W / 2, 280, 22); }
+  } else if (state === 'menu') {
+    drawBG(curPhase()); bgOff += 2;
+    drawGirl(180, GROUND, false, tAll * 0.3, curPhase(), false); P.onGround = true;
+    drawJake(780, 1);
+    drawOverlay(0.35);
+    text("Mia's Awakening", W / 2, 100, 58);
+    text('A love story you can run through', W / 2, 150, 22, '#ffd6e6');
+    button(progress > 0 && progress < ENDLESS_INDEX ? 'CONTINUE  (Level ' + (progress + 1) + ')' : 'PLAY', W / 2 - 160, 200, 320, 54, beginGame);
+    button(progress >= ENDLESS_INDEX ? 'ENDLESS MODE' : 'ENDLESS MODE (finish the story)', W / 2 - 160, 268, 320, 54, () => startLevel(ENDLESS_INDEX), progress < ENDLESS_INDEX);
+    button(muted ? 'SOUND: OFF' : 'SOUND: ON', W / 2 - 160, 336, 320, 46, toggleMute);
+    text('Jump: SPACE / UP     Duck: DOWN     Pause: P     Mute: M', W / 2, 410, 16, 'rgba(255,255,255,.85)');
+    text('Touch: tap left side to jump, hold right side to duck', W / 2, 436, 16, 'rgba(255,255,255,.85)');
+    if (bestStory) text('Best story score: ' + bestStory, W / 2, 480, 16, '#ffd6e6');
+    if (bestEndless) text('Best endless score: ' + bestEndless, W / 2, 504, 16, '#ffd6e6');
+  } else if (state === 'story') {
+    drawBG(getLevelSafePhase()); drawOverlay(0.72);
+    text(story.title, W / 2, 80, 36, '#ffd6e6');
+    ctx.font = '24px Arial,Helvetica,sans-serif';
+    let y = 150;
+    for (let i = 0; i < story.shown; i++) {
+      ctx.font = '24px Arial,Helvetica,sans-serif';
+      for (const ln of wrap(story.lines[i], 720)) { text(ln, W / 2, y, 24, '#fff', 'center', 'normal'); y += 34; }
+      y += 12;
+    }
+    const last = story.shown >= story.lines.length;
+    ctx.globalAlpha = 0.5 + 0.5 * Math.sin(tAll * 0.08);
+    text(last ? 'Press SPACE or tap to continue' : 'Press SPACE or tap', W / 2, H - 40, 18, '#ffd6e6');
+    ctx.globalAlpha = 1;
+  } else if (state === 'over') {
+    drawPlay(); drawOverlay(0.7);
+    text("Jake's excuses got you", W / 2, 190, 44);
+    text("You were so close. Mia doesn't give up.", W / 2, 240, 22, '#ffd6e6');
+    button('TRY AGAIN', W / 2 - 150, 290, 300, 54, () => startLevel(lvl));
+    button('MENU', W / 2 - 150, 356, 300, 46, toMenu);
+  } else if (state === 'endlessover') {
+    drawPlay(); drawOverlay(0.7);
+    text('You stumbled, but you are still growing', W / 2, 170, 38);
+    text('Score: ' + G.score + '     Best: ' + bestEndless, W / 2, 230, 26, '#ffd84d');
+    text('Endless Mode never ends. Run again!', W / 2, 270, 20, '#ffd6e6');
+    button('RUN AGAIN', W / 2 - 150, 310, 300, 54, () => startLevel(ENDLESS_INDEX));
+    button('MENU', W / 2 - 150, 376, 300, 46, toMenu);
+  }
+}
+function getLevelSafePhase() { return getLevel(Math.min(lvl, ENDLESS_INDEX)).phase; }
+
+/* ---------- main loop ---------- */
+let last = performance.now();
+function frame(now) {
+  let dt = (now - last) / 16.667; last = now; if (dt > 3) dt = 3;
+  update(dt); draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
